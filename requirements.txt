@@ -1,4 +1,4 @@
 streamlit
 google-genai
 supabase==2.34.3
-streamlit-cookies-manager
+streamlit-cookies-manager-v2
