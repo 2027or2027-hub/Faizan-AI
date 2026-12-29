@@ -7,7 +7,7 @@ from supabase import create_client, ClientOptions
 from supabase_auth import SyncSupportedStorage
 from streamlit_cookies_manager import EncryptedCookieManager
 
-
+ 
 st.set_page_config(
     page_title="FAIZAN AI",
     page_icon="🤖",
