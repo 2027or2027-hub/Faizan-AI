@@ -1,22 +1,63 @@
+from urllib.parse import urlencode
+import uuid
+
 import streamlit as st
 from google import genai
-from supabase import create_client
-import uuid
+from supabase import create_client, ClientOptions
+from supabase_auth import SyncSupportedStorage
+from streamlit_cookies_manager import EncryptedCookieManager
+
+
+# PAGE CONFIG
 
 st.set_page_config(
     page_title="FAIZAN AI",
-    page_icon="🤖"
+    page_icon="🤖",
+    layout="wide"
 )
 
-st.title("🤖 FAIZAN AI")
-st.caption("Your Personal AI Assistant")
 
-# Connections
+# COOKIE STORAGE
+
+cookies = EncryptedCookieManager(
+    prefix="faizan-ai/",
+    password=st.secrets["COOKIES_PASSWORD"]
+)
+
+if not cookies.ready():
+    st.stop()
+
+
+class CookieStorage(SyncSupportedStorage):
+
+    def get_item(self, key: str) -> str | None:
+        return cookies.get(key)
+
+    def set_item(self, key: str, value: str) -> None:
+        cookies[key] = value
+        cookies.save()
+
+    def remove_item(self, key: str) -> None:
+        if key in cookies:
+            del cookies[key]
+            cookies.save()
+
+
+# CONNECTIONS
+
 try:
+
     if "supabase" not in st.session_state:
+
+        options = ClientOptions(
+            storage=CookieStorage(),
+            flow_type="pkce"
+        )
+
         st.session_state.supabase = create_client(
             st.secrets["SUPABASE_URL"],
-            st.secrets["SUPABASE_KEY"]
+            st.secrets["SUPABASE_KEY"],
+            options=options
         )
 
     supabase = st.session_state.supabase
@@ -30,7 +71,57 @@ except Exception as e:
     st.stop()
 
 
-# Authentication
+# GOOGLE OAUTH CALLBACK
+
+if "code" in st.query_params:
+
+    try:
+
+        callback_url = (
+            "https://faizan-ai.streamlit.app/?"
+            + urlencode(dict(st.query_params))
+        )
+
+        supabase.auth.initialize_from_url(callback_url)
+
+        user = supabase.auth.get_user()
+
+        st.session_state.user_id = user.user.id
+
+        st.query_params.clear()
+
+        st.success("Google Login Successful!")
+
+        st.rerun()
+
+    except Exception as e:
+
+        st.error(f"Google Login Error: {e}")
+
+
+# RESTORE LOGIN SESSION
+
+if "user_id" not in st.session_state:
+
+    try:
+
+        session = supabase.auth.get_session()
+
+        if session and session.user:
+            st.session_state.user_id = session.user.id
+
+    except Exception:
+        pass
+
+
+# APP TITLE
+
+st.title("🤖 FAIZAN AI")
+st.caption("Your Personal AI Assistant")
+
+
+# AUTHENTICATION
+
 if "user_id" not in st.session_state:
 
     st.subheader("Welcome to FAIZAN AI")
@@ -41,9 +132,29 @@ if "user_id" not in st.session_state:
 
     with login_tab:
 
+        if st.button("Continue with Google"):
+
+            try:
+
+                result = supabase.auth.sign_in_with_oauth({
+                    "provider": "google",
+                    "options": {
+                        "redirect_to": "https://faizan-ai.streamlit.app"
+                    }
+                })
+
+                st.link_button(
+                    "Open Google Login",
+                    result.url
+                )
+
+            except Exception as e:
+                st.error(f"Google Error: {e}")
+
         with st.form("login_form"):
 
             email = st.text_input("Email")
+
             password = st.text_input(
                 "Password",
                 type="password"
@@ -54,6 +165,7 @@ if "user_id" not in st.session_state:
             if login:
 
                 try:
+
                     result = supabase.auth.sign_in_with_password({
                         "email": email,
                         "password": password
@@ -70,7 +182,10 @@ if "user_id" not in st.session_state:
 
         with st.form("signup_form"):
 
-            email = st.text_input("Email", key="signup_email")
+            email = st.text_input(
+                "Email",
+                key="signup_email"
+            )
 
             password = st.text_input(
                 "Password",
@@ -83,18 +198,22 @@ if "user_id" not in st.session_state:
             if signup:
 
                 try:
+
                     result = supabase.auth.sign_up({
                         "email": email,
                         "password": password
                     })
 
-                    if result.session:
+                    if result.session and result.user:
 
                         st.session_state.user_id = result.user.id
+
                         st.success("Account created!")
+
                         st.rerun()
 
                     else:
+
                         st.success(
                             "Account created! Please verify your email, "
                             "then log in."
@@ -106,156 +225,224 @@ if "user_id" not in st.session_state:
     st.stop()
 
 
-# Logged-in user
+# USER ID
+
 user_id = st.session_state.user_id
 
-if st.button("Logout"):
 
-    supabase.auth.sign_out()
+# CHAT HISTORY
 
-    for key in [
-        "user_id",
-        "chat_id",
-        "messages",
-        "loaded_chat_id"
-    ]:
-        st.session_state.pop(key, None)
+try:
 
-    st.rerun()
+    history_result = (
+        supabase.table("chat_history")
+        .select("*")
+        .eq("user_id", user_id)
+        .order("created_at")
+        .execute()
+    )
 
+    all_messages = history_result.data or []
+
+except Exception as e:
+
+    st.error(f"History Error: {e}")
+    all_messages = []
+
+
+# GET AVAILABLE CHATS
+
+chat_ids = []
+
+for message in all_messages:
+
+    chat_id = message["session_id"]
+
+    if chat_id not in chat_ids:
+        chat_ids.append(chat_id)
+
+
+# SIDEBAR
+
+with st.sidebar:
+
+    st.title("💬 FAIZAN AI")
+
+    if st.button("➕ New Chat", use_container_width=True):
+
+        st.session_state.chat_id = str(uuid.uuid4())
+
+        st.rerun()
+
+    st.divider()
+
+    st.subheader("Chat History")
+
+    for index, saved_chat_id in enumerate(
+        reversed(chat_ids)
+    ):
+
+        if st.button(
+            f"Chat {len(chat_ids) - index}",
+            key=f"chat_{saved_chat_id}",
+            use_container_width=True
+        ):
+
+            st.session_state.chat_id = saved_chat_id
+
+            st.rerun()
+
+    st.divider()
+
+    if st.button("Logout", use_container_width=True):
+
+        try:
+            supabase.auth.sign_out()
+
+        except Exception:
+            pass
+
+        st.session_state.clear()
+
+        st.rerun()
+
+
+# CURRENT CHAT
+
+if "chat_id" not in st.session_state:
+
+    if chat_ids:
+        st.session_state.chat_id = chat_ids[-1]
+
+    else:
+        st.session_state.chat_id = str(uuid.uuid4())
+
+
+chat_id = st.session_state.chat_id
+
+
+# LOAD CURRENT CHAT
+
+current_messages = [
+    message
+    for message in all_messages
+    if message["session_id"] == chat_id
+]
+
+
+# DISPLAY MESSAGES
+
+for message in current_messages:
+
+    with st.chat_message(message["role"]):
+
+        st.markdown(message["content"])
+
+
+# SYSTEM PROMPT
 
 SYSTEM_PROMPT = """
-You are FAIZAN AI, a helpful intelligent assistant.
-Understand Urdu, Roman Urdu and English.
-Reply in the user's language.
-Help with coding, Python, maths and general knowledge.
-Remember previous messages in the conversation.
-Be clear, friendly and accurate.
+You are FAIZAN AI, a helpful personal AI assistant.
+
+You can communicate in:
+- English
+- Urdu
+- Roman Urdu
+
+Reply in the language used by the user.
+
+Give clear, accurate and helpful answers.
+Keep answers easy to understand.
 """
 
 
-# Chat ID
-if "chat_id" not in st.session_state:
+# CHAT INPUT
 
-    chat_id = st.query_params.get("chat_id")
+prompt = st.chat_input("Message FAIZAN AI...")
 
-    if not chat_id:
-        chat_id = str(uuid.uuid4())
-
-    st.session_state.chat_id = chat_id
-    st.query_params["chat_id"] = chat_id
-
-
-# Load user-specific history
-if st.session_state.get("loaded_chat_id") != st.session_state.chat_id:
-
-    try:
-
-        result = (
-            supabase.table("chat_history")
-            .select("*")
-            .eq("user_id", user_id)
-            .eq("session_id", st.session_state.chat_id)
-            .order("created_at")
-            .execute()
-        )
-
-        st.session_state.messages = [
-            {
-                "role": m["role"],
-                "content": m["content"]
-            }
-            for m in result.data
-        ]
-
-        st.session_state.loaded_chat_id = st.session_state.chat_id
-
-    except Exception as e:
-        st.error(f"History Error: {e}")
-        st.stop()
-
-
-# New Chat
-if st.button("➕ New Chat"):
-
-    st.session_state.chat_id = str(uuid.uuid4())
-    st.session_state.messages = []
-
-    st.query_params["chat_id"] = st.session_state.chat_id
-
-    st.rerun()
-
-
-# Display messages
-for msg in st.session_state.messages:
-
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
-
-
-# Chat input
-prompt = st.chat_input("Ask FAIZAN AI anything...")
 
 if prompt:
+
+    # SAVE USER MESSAGE
 
     try:
 
         supabase.table("chat_history").insert({
+            "session_id": chat_id,
             "user_id": user_id,
-            "session_id": st.session_state.chat_id,
             "role": "user",
             "content": prompt
         }).execute()
 
-        st.session_state.messages.append({
-            "role": "user",
-            "content": prompt
+    except Exception as e:
+
+        st.error(f"Message Save Error: {e}")
+        st.stop()
+
+
+    with st.chat_message("user"):
+        st.markdown(prompt)
+
+
+    # PREPARE GEMINI HISTORY
+
+    gemini_history = []
+
+    for message in current_messages:
+
+        gemini_role = (
+            "model"
+            if message["role"] == "assistant"
+            else "user"
+        )
+
+        gemini_history.append({
+            "role": gemini_role,
+            "parts": [
+                {"text": message["content"]}
+            ]
         })
 
-        with st.chat_message("user"):
-            st.markdown(prompt)
 
-        history = [
-            {
-                "role": "user" if m["role"] == "user" else "model",
-                "parts": [{"text": m["content"]}]
-            }
-            for m in st.session_state.messages
+    gemini_history.append({
+        "role": "user",
+        "parts": [
+            {"text": prompt}
         ]
+    })
 
-        with st.chat_message("assistant"):
+
+    # GENERATE AI RESPONSE
+
+    with st.chat_message("assistant"):
+
+        try:
 
             with st.spinner("FAIZAN AI is thinking..."):
 
                 response = client.models.generate_content(
                     model="gemini-3.5-flash-lite",
-                    contents=history,
+                    contents=gemini_history,
                     config={
-                        "system_instruction": SYSTEM_PROMPT,
-                        "temperature": 0.7,
-                        "max_output_tokens": 2048
+                        "system_instruction": SYSTEM_PROMPT
                     }
                 )
 
-                answer = response.text or "Please try again."
+                answer = response.text
 
                 st.markdown(answer)
 
-        supabase.table("chat_history").insert({
-            "user_id": user_id,
-            "session_id": st.session_state.chat_id,
-            "role": "assistant",
-            "content": answer
-        }).execute()
 
-        st.session_state.messages.append({
-            "role": "assistant",
-            "content": answer
-        })
+            # SAVE AI RESPONSE
 
-    except Exception as e:
-        st.error(f"Error: {e}")
+            supabase.table("chat_history").insert({
+                "session_id": chat_id,
+                "user_id": user_id,
+                "role": "assistant",
+                "content": answer
+            }).execute()
 
 
-st.divider()
-st.caption("⚡ FAIZAN AI | Powered by Gemini")
+        except Exception as e:
+
+            st.error(f"AI Error: {e}")
