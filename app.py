@@ -7,6 +7,7 @@ from supabase import create_client, ClientOptions
 from supabase_auth import SyncSupportedStorage
 from streamlit_cookies_manager import EncryptedCookieManager
 
+
 # PAGE CONFIG
 
 st.set_page_config(
@@ -65,7 +66,7 @@ try:
     )
 
 except Exception as e:
-    st.error(f"Connection Error: {e}")
+    st.error(f"Connection Error: {type(e).__name__}: {e}")
     st.stop()
 
 
@@ -84,7 +85,7 @@ if "code" in st.query_params:
         session = supabase.auth.get_session()
 
         if session is None or session.user is None:
-            st.error("Google Login failed. Please try again.")
+            st.error("Google Login failed. Session not found.")
             st.stop()
 
         st.session_state.user_id = session.user.id
@@ -95,7 +96,9 @@ if "code" in st.query_params:
         st.rerun()
 
     except Exception as e:
-        st.error(f"Google Login Error: {e}")
+        st.error(
+            f"Google Login Error: {type(e).__name__}: {e}"
+        )
         st.stop()
 
 
@@ -109,8 +112,8 @@ if "user_id" not in st.session_state:
         if session and session.user:
             st.session_state.user_id = session.user.id
 
-    except Exception:
-        pass
+    except Exception as e:
+        st.warning(f"Session Restore Error: {e}")
 
 
 # APP TITLE
@@ -131,23 +134,29 @@ if "user_id" not in st.session_state:
 
     with login_tab:
 
-        if st.button("Continue with Google"):
+        if st.button(
+            "Continue with Google",
+            use_container_width=True
+        ):
 
             try:
                 result = supabase.auth.sign_in_with_oauth({
                     "provider": "google",
                     "options": {
-                        "redirect_to": "https://faizan-ai.streamlit.app"
+                        "redirect_to": "https://faizan-ai.streamlit.app/"
                     }
                 })
 
                 st.link_button(
-                    "Open Google Login",
-                    result.url
+                    "Continue to Google",
+                    result.url,
+                    use_container_width=True
                 )
 
             except Exception as e:
-                st.error(f"Google Error: {e}")
+                st.error(
+                    f"Google Error: {type(e).__name__}: {e}"
+                )
 
         with st.form("login_form"):
 
@@ -158,7 +167,10 @@ if "user_id" not in st.session_state:
                 type="password"
             )
 
-            login = st.form_submit_button("Login")
+            login = st.form_submit_button(
+                "Login",
+                use_container_width=True
+            )
 
             if login:
 
@@ -168,9 +180,11 @@ if "user_id" not in st.session_state:
                         "password": password
                     })
 
-                    st.session_state.user_id = result.user.id
-
-                    st.rerun()
+                    if result.user:
+                        st.session_state.user_id = result.user.id
+                        st.rerun()
+                    else:
+                        st.error("Login failed. User not found.")
 
                 except Exception as e:
                     st.error(f"Login Error: {e}")
@@ -190,7 +204,10 @@ if "user_id" not in st.session_state:
                 key="signup_password"
             )
 
-            signup = st.form_submit_button("Create Account")
+            signup = st.form_submit_button(
+                "Create Account",
+                use_container_width=True
+            )
 
             if signup:
 
@@ -205,7 +222,6 @@ if "user_id" not in st.session_state:
                         st.session_state.user_id = result.user.id
 
                         st.success("Account created!")
-
                         st.rerun()
 
                     else:
@@ -264,16 +280,13 @@ with st.sidebar:
     if st.button("➕ New Chat", use_container_width=True):
 
         st.session_state.chat_id = str(uuid.uuid4())
-
         st.rerun()
 
     st.divider()
 
     st.subheader("Chat History")
 
-    for index, saved_chat_id in enumerate(
-        reversed(chat_ids)
-    ):
+    for index, saved_chat_id in enumerate(reversed(chat_ids)):
 
         if st.button(
             f"Chat {len(chat_ids) - index}",
@@ -282,7 +295,6 @@ with st.sidebar:
         ):
 
             st.session_state.chat_id = saved_chat_id
-
             st.rerun()
 
     st.divider()
@@ -292,11 +304,10 @@ with st.sidebar:
         try:
             supabase.auth.sign_out()
 
-        except Exception:
-            pass
+        except Exception as e:
+            st.warning(f"Logout warning: {e}")
 
         st.session_state.clear()
-
         st.rerun()
 
 
@@ -328,7 +339,6 @@ current_messages = [
 for message in current_messages:
 
     with st.chat_message(message["role"]):
-
         st.markdown(message["content"])
 
 
@@ -338,7 +348,6 @@ SYSTEM_PROMPT = """
 You are FAIZAN AI, a helpful personal AI assistant.
 
 You can communicate in:
-
 - English
 - Urdu
 - Roman Urdu
@@ -416,7 +425,10 @@ if prompt:
                     }
                 )
 
-                answer = response.text or "Sorry, I could not generate a response."
+                answer = (
+                    response.text
+                    or "Sorry, I could not generate a response."
+                )
 
                 st.markdown(answer)
 
@@ -431,5 +443,4 @@ if prompt:
             }).execute()
 
         except Exception as e:
-            st.error(f"AI Error: {e}")
- 
+            st.error(f"AI Error: {type(e).__name__}: {e}")
