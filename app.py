@@ -8,7 +8,7 @@ from supabase_auth import SyncSupportedStorage
 from streamlit_cookies_manager import EncryptedCookieManager
 
 
-# PAGE CONFIG
+# PAGE 
 
 st.set_page_config(
     page_title="FAIZAN AI",
