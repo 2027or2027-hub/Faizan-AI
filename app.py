@@ -1,5 +1,4 @@
 from urllib.parse import urlencode
-import threading
 import uuid
 
 import streamlit as st
@@ -24,6 +23,19 @@ except Exception as e:
     st.stop()
 
 
+# REQUIRED SUPABASE SETTINGS
+try:
+    SUPABASE_URL = st.secrets["SUPABASE_URL"]
+    SUPABASE_PUBLIC_KEY = st.secrets["SUPABASE_KEY"]
+    SUPABASE_SECRET_KEY = st.secrets["SUPABASE_SECRET_KEY"]
+except Exception as e:
+    st.error(
+        "Supabase Secrets missing. Required: SUPABASE_URL, SUPABASE_KEY, "
+        f"SUPABASE_SECRET_KEY. Details: {type(e).__name__}: {e}"
+    )
+    st.stop()
+
+
 # GUEST SESSION
 if "guest_mode" not in st.session_state:
     st.session_state.guest_mode = False
@@ -33,7 +45,7 @@ if "chat_id" not in st.session_state:
     st.session_state.chat_id = str(uuid.uuid4())
 
 
-# SHARED SERVER-SIDE AUTH STORAGE
+# AUTH FLOW NAMESPACE
 AUTH_PARAM = "faizan_auth"
 
 
@@ -48,9 +60,7 @@ def normalize_auth_id(value):
 
 auth_storage_id = normalize_auth_id(st.query_params.get(AUTH_PARAM))
 if auth_storage_id is None:
-    auth_storage_id = normalize_auth_id(
-        st.session_state.get("auth_storage_id")
-    )
+    auth_storage_id = normalize_auth_id(st.session_state.get("auth_storage_id"))
 if auth_storage_id is None:
     auth_storage_id = uuid.uuid4().hex
 
@@ -59,95 +69,106 @@ if st.query_params.get(AUTH_PARAM) != auth_storage_id:
     st.query_params[AUTH_PARAM] = auth_storage_id
 
 
+# SERVER-SIDE DATABASE STORAGE FOR SUPABASE AUTH
+# The secret key is used only by this server-side app. Never expose it in client code.
 @st.cache_resource
-
-def get_shared_auth_store():
-    # Shared across Streamlit reruns and browser sessions in this app process.
-    return {"values": {}, "lock": threading.RLock()}
+def get_auth_storage_admin_client():
+    return create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
 
 
-class SharedAuthStorage(SyncSupportedStorage):
-    def __init__(self, shared_store, namespace):
-        self.shared_store = shared_store
+class DatabaseAuthStorage(SyncSupportedStorage):
+    def __init__(self, admin_client, namespace):
+        self.admin_client = admin_client
         self.prefix = f"{namespace}:"
+        self.table_name = "faizan_auth_storage"
 
     def get_item(self, key: str) -> str | None:
         full_key = self.prefix + key
-        with self.shared_store["lock"]:
-            return self.shared_store["values"].get(full_key)
+        result = (
+            self.admin_client.table(self.table_name)
+            .select("storage_value")
+            .eq("storage_key", full_key)
+            .limit(1)
+            .execute()
+        )
+        rows = result.data or []
+        return rows[0]["storage_value"] if rows else None
 
     def set_item(self, key: str, value: str) -> None:
         full_key = self.prefix + key
-        with self.shared_store["lock"]:
-            self.shared_store["values"][full_key] = value
+        self.admin_client.table(self.table_name).upsert(
+            {
+                "storage_key": full_key,
+                "storage_value": value,
+            },
+            on_conflict="storage_key",
+        ).execute()
 
     def remove_item(self, key: str) -> None:
         full_key = self.prefix + key
-        with self.shared_store["lock"]:
-            self.shared_store["values"].pop(full_key, None)
+        (
+            self.admin_client.table(self.table_name)
+            .delete()
+            .eq("storage_key", full_key)
+            .execute()
+        )
 
     def has_pkce_verifier(self) -> bool:
-        # Exposes only whether a verifier exists, never its value.
-        with self.shared_store["lock"]:
-            return any(
-                key.startswith(self.prefix) and key.endswith("code-verifier")
-                for key in self.shared_store["values"]
-            )
+        result = (
+            self.admin_client.table(self.table_name)
+            .select("storage_key")
+            .like("storage_key", f"{self.prefix}%")
+            .execute()
+        )
+        return any(
+            str(row.get("storage_key", "")).endswith("code-verifier")
+            for row in (result.data or [])
+        )
 
     def clear_namespace(self) -> None:
-        with self.shared_store["lock"]:
-            keys = [
-                key for key in self.shared_store["values"]
-                if key.startswith(self.prefix)
-            ]
-            for key in keys:
-                del self.shared_store["values"][key]
-
-
-@st.cache_resource
-
-def get_supabase_bundle(storage_namespace):
-    shared_store = get_shared_auth_store()
-    auth_storage = SharedAuthStorage(shared_store, storage_namespace)
-    options = ClientOptions(storage=auth_storage, flow_type="pkce")
-    supabase_client = create_client(
-        st.secrets["SUPABASE_URL"],
-        st.secrets["SUPABASE_KEY"],
-        options=options,
-    )
-    return supabase_client, auth_storage
+        (
+            self.admin_client.table(self.table_name)
+            .delete()
+            .like("storage_key", f"{self.prefix}%")
+            .execute()
+        )
 
 
 try:
-    supabase, auth_storage = get_supabase_bundle(auth_storage_id)
+    auth_admin_client = get_auth_storage_admin_client()
+    auth_storage = DatabaseAuthStorage(auth_admin_client, auth_storage_id)
+
+    # The normal app client continues to use the publishable/anon key.
+    options = ClientOptions(storage=auth_storage, flow_type="pkce")
+    supabase = create_client(
+        SUPABASE_URL,
+        SUPABASE_PUBLIC_KEY,
+        options=options,
+    )
 except Exception as e:
     st.error(f"Supabase Connection Error: {type(e).__name__}: {e}")
     st.stop()
 
 
 # GOOGLE OAUTH CALLBACK
-# Use the v2.34.3 explicit code-exchange API so any AuthError is shown here.
-# This avoids silently continuing when initialize_from_url returns no session.
 if not st.session_state.guest_mode and "code" in st.query_params:
     oauth_code = st.query_params.get("code")
-    verifier_present = auth_storage.has_pkce_verifier()
     print(
         "[FAIZAN AI AUTH] OAuth callback received; "
         f"namespace_present={bool(auth_storage_id)}; "
-        f"pkce_verifier_present={verifier_present}"
+        f"pkce_verifier_present={auth_storage.has_pkce_verifier()}"
     )
 
     try:
         if not oauth_code:
-            raise RuntimeError("The OAuth callback did not contain an authorization code.")
+            raise RuntimeError("OAuth callback did not contain an authorization code.")
 
-        if not verifier_present:
+        if not auth_storage.has_pkce_verifier():
             raise RuntimeError(
-                "PKCE verifier is missing from this server's shared storage. "
-                "The authorization code was not exchanged."
+                "PKCE verifier was not found in the persistent Supabase storage. "
+                "Start a fresh Google login and check the Supabase storage table."
             )
 
-        # supabase==2.34.3 uses the dictionary form for this method.
         exchange_result = supabase.auth.exchange_code_for_session(
             {"auth_code": oauth_code}
         )
@@ -159,16 +180,16 @@ if not st.session_state.guest_mode and "code" in st.query_params:
 
         if user is None:
             raise RuntimeError(
-                "Supabase completed the code-exchange call but returned no user. "
-                "No login session was established."
+                "Supabase exchanged the code but returned no user session."
             )
 
         st.session_state.user_id = user.id
+        # Keep the auth namespace URL parameter; it is harmless and helps
+        # retain the same namespace if the app reruns.
         del st.query_params["code"]
         st.rerun()
 
     except Exception as e:
-        # Do not print the authorization code, verifier, or any tokens.
         print(f"[FAIZAN AI AUTH] Code exchange failed: {type(e).__name__}: {e}")
         st.error(f"Google Login Error: {type(e).__name__}: {e}")
 
@@ -193,7 +214,6 @@ You can communicate in:
 - Roman Urdu
 
 Reply in the language used by the user.
-
 Give clear, accurate and helpful answers.
 Keep answers easy to understand.
 """
@@ -236,12 +256,12 @@ if "user_id" not in st.session_state and not st.session_state.guest_mode:
                 verifier_present = auth_storage.has_pkce_verifier()
                 print(
                     "[FAIZAN AI AUTH] OAuth started; "
-                    f"pkce_verifier_stored={verifier_present}"
+                    f"pkce_verifier_persisted={verifier_present}"
                 )
                 if not verifier_present:
                     st.error(
-                        "Supabase did not store a PKCE verifier when Google Login started. "
-                        "Check the Streamlit logs for the FAIZAN AI AUTH diagnostic."
+                        "Supabase did not persist the PKCE verifier. "
+                        "Check the Streamlit logs and Supabase table."
                     )
                 else:
                     st.link_button(
