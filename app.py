@@ -11,7 +11,7 @@ from streamlit_cookies_manager import EncryptedCookieManager
 # PAGE CONFIG
 
 st.set_page_config(
-    page_title="FAIZAN AI",
+    page_title="FAIZAN AI - Free AI Assistant",
     page_icon="🤖",
     layout="wide"
 )
@@ -156,10 +156,15 @@ Keep answers easy to understand.
 """
 
 
-# APP TITLE
+# APP TITLE AND INTRODUCTION
 
 st.title("🤖 FAIZAN AI")
 st.caption("Your Personal AI Assistant")
+
+st.markdown(
+    "FAIZAN AI is a free AI assistant for helpful conversations "
+    "in English, Urdu, and Roman Urdu."
+)
 
 
 # AUTHENTICATION
