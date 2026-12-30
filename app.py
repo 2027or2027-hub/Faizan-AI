@@ -224,10 +224,6 @@ if (
                     }
                 })
 
-                # Flush the PKCE verifier cookie before the user
-                # leaves the app for Google's authentication page.
-                cookies.save()
-
                 st.link_button(
                     "Open Google Login",
                     result.url,
