@@ -1,11 +1,11 @@
 from urllib.parse import urlencode
+import threading
 import uuid
 
 import streamlit as st
 from google import genai
 from supabase import create_client, ClientOptions
 from supabase_auth import SyncSupportedStorage
-from streamlit_cookies_manager import EncryptedCookieManager
 
 
 # PAGE CONFIG
@@ -24,7 +24,7 @@ try:
         api_key=st.secrets["GEMINI_API_KEY"]
     )
 except Exception as e:
-    st.error(f"Gemini Connection Error: {e}")
+    st.error(f"Gemini Connection Error: {type(e).__name__}: {e}")
     st.stop()
 
 
@@ -40,80 +40,111 @@ if "chat_id" not in st.session_state:
     st.session_state.chat_id = str(uuid.uuid4())
 
 
-# COOKIE STORAGE
-# Wait for the browser cookie component before creating Supabase.
-# This is important because PKCE stores its verifier in this storage.
+# SHARED AUTH STORAGE
+#
+# Supabase Python stores the PKCE verifier in its auth session storage.
+# Streamlit reruns the script and OAuth returns in a new Streamlit session,
+# so the verifier must live in storage shared across those script sessions.
+#
+# Each browser login gets a random namespace ID in the callback URL. The ID
+# contains no access token; it only selects that login's server-side storage.
 
-try:
-    cookies = EncryptedCookieManager(
-        prefix="faizan-ai/",
-        password=st.secrets["COOKIES_PASSWORD"]
+AUTH_PARAM = "faizan_auth"
+
+
+def normalize_auth_id(value):
+    if not value:
+        return None
+    try:
+        return uuid.UUID(str(value)).hex
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+auth_storage_id = normalize_auth_id(
+    st.query_params.get(AUTH_PARAM)
+)
+
+if auth_storage_id is None:
+    auth_storage_id = normalize_auth_id(
+        st.session_state.get("auth_storage_id")
     )
-except Exception as e:
-    st.error(f"Cookie Storage Error: {e}")
-    st.stop()
 
-if not cookies.ready():
-    st.info("Preparing secure login storage. Please wait...")
-    st.stop()
+if auth_storage_id is None:
+    auth_storage_id = uuid.uuid4().hex
+
+st.session_state.auth_storage_id = auth_storage_id
+
+# Keep the namespace in the page URL so a callback/new browser session can
+# reconnect to the same server-side storage. It is not an access token.
+if st.query_params.get(AUTH_PARAM) != auth_storage_id:
+    st.query_params[AUTH_PARAM] = auth_storage_id
 
 
-class CookieStorage(SyncSupportedStorage):
-    """
-    Browser-cookie storage for Supabase Auth.
+@st.cache_resource
+def get_shared_auth_store():
+    # One process-wide store, namespaced separately for each browser login.
+    return {
+        "values": {},
+        "lock": threading.RLock()
+    }
 
-    Supabase can write several auth keys during one operation. Saving from
-    every set_item/remove_item call creates duplicate Streamlit component
-    keys, so changes are flushed once per script run instead.
-    """
 
-    def __init__(self, cookie_manager):
-        self.cookie_manager = cookie_manager
-        self.dirty = False
-        self.verifier_read = False
+class SharedAuthStorage(SyncSupportedStorage):
+
+    def __init__(self, shared_store, namespace):
+        self.shared_store = shared_store
+        self.prefix = f"{namespace}:"
 
     def get_item(self, key: str) -> str | None:
-        value = self.cookie_manager.get(key)
-        if "verifier" in key.lower() and value:
-            self.verifier_read = True
-        return value
+        full_key = self.prefix + key
+        with self.shared_store["lock"]:
+            return self.shared_store["values"].get(full_key)
 
     def set_item(self, key: str, value: str) -> None:
-        self.cookie_manager[key] = value
-        self.dirty = True
+        full_key = self.prefix + key
+        with self.shared_store["lock"]:
+            self.shared_store["values"][full_key] = value
 
     def remove_item(self, key: str) -> None:
-        if key in self.cookie_manager:
-            del self.cookie_manager[key]
-            self.dirty = True
+        full_key = self.prefix + key
+        with self.shared_store["lock"]:
+            self.shared_store["values"].pop(full_key, None)
+
+    def clear_namespace(self) -> None:
+        with self.shared_store["lock"]:
+            keys = [
+                key for key in self.shared_store["values"]
+                if key.startswith(self.prefix)
+            ]
+            for key in keys:
+                del self.shared_store["values"][key]
 
 
-cookie_storage = CookieStorage(cookies)
+@st.cache_resource
+def get_supabase_bundle(storage_namespace):
+    shared_store = get_shared_auth_store()
+    auth_storage = SharedAuthStorage(
+        shared_store,
+        storage_namespace
+    )
 
-
-def flush_auth_cookies():
-    """Persist Supabase auth-storage changes using one save call."""
-    if cookie_storage.dirty:
-        cookies.save()
-        cookie_storage.dirty = False
-
-
-# SUPABASE CONNECTION
-# A fresh client on each Streamlit run ensures it uses the currently
-# synchronized browser CookieManager, not a stale instance from an old run.
-
-try:
     options = ClientOptions(
-        storage=cookie_storage,
+        storage=auth_storage,
         flow_type="pkce"
     )
 
-    supabase = create_client(
+    supabase_client = create_client(
         st.secrets["SUPABASE_URL"],
         st.secrets["SUPABASE_KEY"],
         options=options
     )
 
+    return supabase_client, auth_storage
+
+
+try:
+    supabase, auth_storage = get_supabase_bundle(auth_storage_id)
 except Exception as e:
     st.error(f"Supabase Connection Error: {type(e).__name__}: {e}")
     st.stop()
@@ -129,32 +160,30 @@ if not st.session_state.guest_mode and "code" in st.query_params:
             + urlencode(dict(st.query_params))
         )
 
-        # Complete the PKCE code exchange using the verifier saved in
-        # the browser cookie when Google login was initiated.
+        # This client uses the same shared auth storage namespace that was
+        # used when Google login was started, so the PKCE verifier is present.
         supabase.auth.initialize_from_url(callback_url)
-        session = supabase.auth.get_session()
 
-        # Save the new Supabase session before rerunning the app.
-        flush_auth_cookies()
+        session = supabase.auth.get_session()
 
         if session is not None and getattr(session, "user", None) is not None:
             st.session_state.user_id = session.user.id
-            st.query_params.clear()
+
+            # Remove only the one-time authorization code. Keep faizan_auth
+            # in the URL so the session can be restored after a page refresh.
+            if "code" in st.query_params:
+                del st.query_params["code"]
+
             st.rerun()
+
         else:
-            verifier_status = (
-                "found"
-                if cookie_storage.verifier_read
-                else "not found"
-            )
             st.error(
-                "Google returned to FAIZAN AI, but Supabase did not restore "
-                "a session. PKCE verifier was "
-                f"{verifier_status} in browser storage."
+                "Google login returned to FAIZAN AI, but Supabase did not "
+                "return a session. Please copy the complete error shown "
+                "below, if one appears in Streamlit logs."
             )
 
     except Exception as e:
-        flush_auth_cookies()
         st.error(f"Google Login Error: {type(e).__name__}: {e}")
 
 
@@ -168,14 +197,11 @@ if (
     try:
         session = supabase.auth.get_session()
 
-        if session and session.user:
+        if session is not None and getattr(session, "user", None) is not None:
             st.session_state.user_id = session.user.id
 
     except Exception:
         pass
-
-# Persist any token refresh/session restoration performed above.
-flush_auth_cookies()
 
 
 # SYSTEM PROMPT
@@ -246,14 +272,17 @@ if (
         ):
 
             try:
+                redirect_url = (
+                    "https://faizan-ai.streamlit.app/"
+                    f"?{AUTH_PARAM}={auth_storage_id}"
+                )
+
                 result = supabase.auth.sign_in_with_oauth({
                     "provider": "google",
                     "options": {
-                        "redirect_to": "https://faizan-ai.streamlit.app/"
+                        "redirect_to": redirect_url
                     }
                 })
-
-                flush_auth_cookies()
 
                 st.link_button(
                     "Open Google Login",
@@ -288,11 +317,10 @@ if (
                     })
 
                     st.session_state.user_id = result.user.id
-                    flush_auth_cookies()
                     st.rerun()
 
                 except Exception as e:
-                    st.error(f"Login Error: {e}")
+                    st.error(f"Login Error: {type(e).__name__}: {e}")
 
     # SIGN UP
 
@@ -324,7 +352,6 @@ if (
                     if result.session and result.user:
 
                         st.session_state.user_id = result.user.id
-                        flush_auth_cookies()
                         st.rerun()
 
                     else:
@@ -333,9 +360,8 @@ if (
                         )
 
                 except Exception as e:
-                    st.error(f"Signup Error: {e}")
+                    st.error(f"Signup Error: {type(e).__name__}: {e}")
 
-    flush_auth_cookies()
     st.stop()
 
 
@@ -444,8 +470,9 @@ with st.sidebar:
             except Exception:
                 pass
 
-            flush_auth_cookies()
+            auth_storage.clear_namespace()
             st.session_state.clear()
+            st.query_params.clear()
             st.rerun()
 
 
