@@ -59,50 +59,69 @@ if not cookies.ready():
 
 
 class CookieStorage(SyncSupportedStorage):
+    """
+    Browser-cookie storage for Supabase Auth.
+
+    Supabase can write several auth keys during one operation. Saving from
+    every set_item/remove_item call creates duplicate Streamlit component
+    keys, so changes are flushed once per script run instead.
+    """
+
+    def __init__(self, cookie_manager):
+        self.cookie_manager = cookie_manager
+        self.dirty = False
+        self.verifier_read = False
 
     def get_item(self, key: str) -> str | None:
-        return cookies.get(key)
+        value = self.cookie_manager.get(key)
+        if "verifier" in key.lower() and value:
+            self.verifier_read = True
+        return value
 
     def set_item(self, key: str, value: str) -> None:
-        cookies[key] = value
-        cookies.save()
+        self.cookie_manager[key] = value
+        self.dirty = True
 
     def remove_item(self, key: str) -> None:
-        if key in cookies:
-            del cookies[key]
-            cookies.save()
+        if key in self.cookie_manager:
+            del self.cookie_manager[key]
+            self.dirty = True
+
+
+cookie_storage = CookieStorage(cookies)
+
+
+def flush_auth_cookies():
+    """Persist Supabase auth-storage changes using one save call."""
+    if cookie_storage.dirty:
+        cookies.save()
+        cookie_storage.dirty = False
 
 
 # SUPABASE CONNECTION
-
-supabase = None
+# A fresh client on each Streamlit run ensures it uses the currently
+# synchronized browser CookieManager, not a stale instance from an old run.
 
 try:
-    if "supabase" not in st.session_state:
-        options = ClientOptions(
-            storage=CookieStorage(),
-            flow_type="pkce"
-        )
+    options = ClientOptions(
+        storage=cookie_storage,
+        flow_type="pkce"
+    )
 
-        st.session_state.supabase = create_client(
-            st.secrets["SUPABASE_URL"],
-            st.secrets["SUPABASE_KEY"],
-            options=options
-        )
-
-    supabase = st.session_state.supabase
+    supabase = create_client(
+        st.secrets["SUPABASE_URL"],
+        st.secrets["SUPABASE_KEY"],
+        options=options
+    )
 
 except Exception as e:
-    st.error(f"Supabase Connection Error: {e}")
+    st.error(f"Supabase Connection Error: {type(e).__name__}: {e}")
     st.stop()
 
 
 # GOOGLE OAUTH CALLBACK
 
-if (
-    not st.session_state.guest_mode
-    and "code" in st.query_params
-):
+if not st.session_state.guest_mode and "code" in st.query_params:
 
     try:
         callback_url = (
@@ -110,33 +129,33 @@ if (
             + urlencode(dict(st.query_params))
         )
 
-        # Exchange the one-time OAuth code using the PKCE verifier
-        # saved in the browser cookie storage during login.
-        # initialize_from_url performs the PKCE code exchange.
-        # Use the session returned by that exchange first; then fall
-        # back to the persisted session store.
-        auth_response = supabase.auth.initialize_from_url(callback_url)
+        # Complete the PKCE code exchange using the verifier saved in
+        # the browser cookie when Google login was initiated.
+        supabase.auth.initialize_from_url(callback_url)
+        session = supabase.auth.get_session()
 
-        session = getattr(auth_response, "session", None)
-
-        if session is None:
-            session = supabase.auth.get_session()
+        # Save the new Supabase session before rerunning the app.
+        flush_auth_cookies()
 
         if session is not None and getattr(session, "user", None) is not None:
             st.session_state.user_id = session.user.id
             st.query_params.clear()
             st.rerun()
         else:
+            verifier_status = (
+                "found"
+                if cookie_storage.verifier_read
+                else "not found"
+            )
             st.error(
-                "Google login completed, but Supabase returned no session. "
-                "The PKCE verifier may not have persisted in this browser. "
-                "Please start a fresh login in the same browser."
+                "Google returned to FAIZAN AI, but Supabase did not restore "
+                "a session. PKCE verifier was "
+                f"{verifier_status} in browser storage."
             )
 
     except Exception as e:
-        st.error(
-            f"Google Login Error: {type(e).__name__}: {e}"
-        )
+        flush_auth_cookies()
+        st.error(f"Google Login Error: {type(e).__name__}: {e}")
 
 
 # RESTORE LOGIN
@@ -154,6 +173,9 @@ if (
 
     except Exception:
         pass
+
+# Persist any token refresh/session restoration performed above.
+flush_auth_cookies()
 
 
 # SYSTEM PROMPT
@@ -231,6 +253,8 @@ if (
                     }
                 })
 
+                flush_auth_cookies()
+
                 st.link_button(
                     "Open Google Login",
                     result.url,
@@ -264,6 +288,7 @@ if (
                     })
 
                     st.session_state.user_id = result.user.id
+                    flush_auth_cookies()
                     st.rerun()
 
                 except Exception as e:
@@ -299,6 +324,7 @@ if (
                     if result.session and result.user:
 
                         st.session_state.user_id = result.user.id
+                        flush_auth_cookies()
                         st.rerun()
 
                     else:
@@ -309,6 +335,7 @@ if (
                 except Exception as e:
                     st.error(f"Signup Error: {e}")
 
+    flush_auth_cookies()
     st.stop()
 
 
@@ -417,6 +444,7 @@ with st.sidebar:
             except Exception:
                 pass
 
+            flush_auth_cookies()
             st.session_state.clear()
             st.rerun()
 
