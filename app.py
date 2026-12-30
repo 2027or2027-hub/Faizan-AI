@@ -112,18 +112,25 @@ if (
 
         # Exchange the one-time OAuth code using the PKCE verifier
         # saved in the browser cookie storage during login.
-        supabase.auth.initialize_from_url(callback_url)
+        # initialize_from_url performs the PKCE code exchange.
+        # Use the session returned by that exchange first; then fall
+        # back to the persisted session store.
+        auth_response = supabase.auth.initialize_from_url(callback_url)
 
-        session = supabase.auth.get_session()
+        session = getattr(auth_response, "session", None)
 
-        if session and session.user:
+        if session is None:
+            session = supabase.auth.get_session()
+
+        if session is not None and getattr(session, "user", None) is not None:
             st.session_state.user_id = session.user.id
             st.query_params.clear()
             st.rerun()
         else:
             st.error(
-                "Google Login failed: session was not returned. "
-                "Please start Google Login again."
+                "Google login completed, but Supabase returned no session. "
+                "The PKCE verifier may not have persisted in this browser. "
+                "Please start a fresh login in the same browser."
             )
 
     except Exception as e:
