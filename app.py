@@ -41,13 +41,21 @@ if "chat_id" not in st.session_state:
 
 
 # COOKIE STORAGE
+# Wait for the browser cookie component before creating Supabase.
+# This is important because PKCE stores its verifier in this storage.
 
-cookies = EncryptedCookieManager(
-    prefix="faizan-ai/",
-    password=st.secrets["COOKIES_PASSWORD"]
-)
+try:
+    cookies = EncryptedCookieManager(
+        prefix="faizan-ai/",
+        password=st.secrets["COOKIES_PASSWORD"]
+    )
+except Exception as e:
+    st.error(f"Cookie Storage Error: {e}")
+    st.stop()
 
-cookies_ready = cookies.ready()
+if not cookies.ready():
+    st.info("Preparing secure login storage. Please wait...")
+    st.stop()
 
 
 class CookieStorage(SyncSupportedStorage):
@@ -69,33 +77,30 @@ class CookieStorage(SyncSupportedStorage):
 
 supabase = None
 
-if cookies_ready:
+try:
+    if "supabase" not in st.session_state:
+        options = ClientOptions(
+            storage=CookieStorage(),
+            flow_type="pkce"
+        )
 
-    try:
-        if "supabase" not in st.session_state:
+        st.session_state.supabase = create_client(
+            st.secrets["SUPABASE_URL"],
+            st.secrets["SUPABASE_KEY"],
+            options=options
+        )
 
-            options = ClientOptions(
-                storage=CookieStorage(),
-                flow_type="pkce"
-            )
+    supabase = st.session_state.supabase
 
-            st.session_state.supabase = create_client(
-                st.secrets["SUPABASE_URL"],
-                st.secrets["SUPABASE_KEY"],
-                options=options
-            )
-
-        supabase = st.session_state.supabase
-
-    except Exception as e:
-        st.error(f"Supabase Connection Error: {e}")
+except Exception as e:
+    st.error(f"Supabase Connection Error: {e}")
+    st.stop()
 
 
 # GOOGLE OAUTH CALLBACK
 
 if (
     not st.session_state.guest_mode
-    and supabase is not None
     and "code" in st.query_params
 ):
 
@@ -105,6 +110,8 @@ if (
             + urlencode(dict(st.query_params))
         )
 
+        # Exchange the one-time OAuth code using the PKCE verifier
+        # saved in the browser cookie storage during login.
         supabase.auth.initialize_from_url(callback_url)
 
         session = supabase.auth.get_session()
@@ -113,12 +120,16 @@ if (
             st.session_state.user_id = session.user.id
             st.query_params.clear()
             st.rerun()
-
         else:
-            st.error("Google Login failed. Session not found.")
+            st.error(
+                "Google Login failed: session was not returned. "
+                "Please start Google Login again."
+            )
 
     except Exception as e:
-        st.error(f"Google Login Error: {e}")
+        st.error(
+            f"Google Login Error: {type(e).__name__}: {e}"
+        )
 
 
 # RESTORE LOGIN
@@ -126,7 +137,6 @@ if (
 if (
     not st.session_state.guest_mode
     and "user_id" not in st.session_state
-    and supabase is not None
 ):
 
     try:
@@ -206,26 +216,28 @@ if (
             use_container_width=True
         ):
 
-            if not cookies_ready or supabase is None:
-                st.error("Login storage is not ready. Refresh the page.")
-            else:
+            try:
+                result = supabase.auth.sign_in_with_oauth({
+                    "provider": "google",
+                    "options": {
+                        "redirect_to": "https://faizan-ai.streamlit.app/"
+                    }
+                })
 
-                try:
-                    result = supabase.auth.sign_in_with_oauth({
-                        "provider": "google",
-                        "options": {
-                            "redirect_to": "https://faizan-ai.streamlit.app/"
-                        }
-                    })
+                # Flush the PKCE verifier cookie before the user
+                # leaves the app for Google's authentication page.
+                cookies.save()
 
-                    st.link_button(
-                        "Open Google Login",
-                        result.url,
-                        use_container_width=True
-                    )
+                st.link_button(
+                    "Open Google Login",
+                    result.url,
+                    use_container_width=True
+                )
 
-                except Exception as e:
-                    st.error(f"Google Login Error: {e}")
+            except Exception as e:
+                st.error(
+                    f"Google Login Error: {type(e).__name__}: {e}"
+                )
 
         # EMAIL LOGIN
 
